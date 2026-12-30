@@ -1,59 +1,94 @@
 
 import React, { useState, useMemo, useEffect } from 'react';
 import ReactDOM from 'react-dom';
-import jsPDF from 'https://esm.sh/jspdf@2.5.1';
+import jsPDF from 'jspdf';
 import { CashierState, CompletedSale, PaymentMethod, CashierClosingSummary, SystemSettings } from '../types';
 import CurrencyInput from './CurrencyInput';
 
 interface CloseCashierModalProps {
     isOpen: boolean;
     onClose: () => void;
-    onConfirmClose: () => void;
+    onConfirmClose: () => Promise<boolean>;
     cashierState: CashierState;
     sessionSales: CompletedSale[];
+    allSales: CompletedSale[];
+    salesSyncError?: boolean;
 }
 
 const modalRoot = document.getElementById('modal-root');
 
-const CloseCashierModal: React.FC<CloseCashierModalProps & { settings?: SystemSettings }> = ({ isOpen, onClose, onConfirmClose, cashierState, sessionSales, settings }) => {
+const parseOpenDate = (openedAtIso?: string, openTime?: string): Date | null => {
+    if (openedAtIso) {
+        const isoDate = new Date(openedAtIso);
+        if (!isNaN(isoDate.getTime())) return isoDate;
+    }
+    if (!openTime) return null;
+
+    const match = openTime.match(/(\d{2})\/(\d{2})\/(\d{4})[,\s]+(\d{2}):(\d{2})(?::(\d{2}))?/);
+    if (match) {
+        const [, day, month, year, hour, minute, second = '00'] = match;
+        const parsed = new Date(`${year}-${month}-${day}T${hour}:${minute}:${second}`);
+        if (!isNaN(parsed.getTime())) return parsed;
+    }
+
+    const fallback = new Date(openTime);
+    return isNaN(fallback.getTime()) ? null : fallback;
+};
+
+const CloseCashierModal: React.FC<CloseCashierModalProps & { settings?: SystemSettings }> = ({ isOpen, onClose, onConfirmClose, cashierState, sessionSales, salesSyncError = false, settings }) => {
     const [step, setStep] = useState<'input' | 'summary'>('input');
     const [countedCash, setCountedCash] = useState(0);
+    const [isClosing, setIsClosing] = useState(false);
 
     useEffect(() => {
         if (isOpen) {
             setStep('input');
             setCountedCash(0);
+            setIsClosing(false);
         }
     }, [isOpen]);
 
     const summary = useMemo<CashierClosingSummary | null>(() => {
-        if (cashierState.status !== 'open' || !cashierState.openTime) return null;
+        if (cashierState.status !== 'open') return null;
+
+        // Usa apenas as vendas vinculadas à sessão atual do caixa (funciona mesmo se virou a meia-noite ou o PC reiniciou)
+        const financiallyCompletedSalesInSession = sessionSales.filter(s => {
+            return s.status === 'completed' && s.paymentMethod !== 'Fiado';
+        });
 
         const payments: { [key in PaymentMethod]?: number } & { total: number } = { total: 0 };
-        sessionSales.forEach(sale => {
-            if (sale.status === 'completed') {
-                if (sale.payments && sale.payments.length > 0) {
-                    sale.payments.forEach(p => {
-                        payments[p.method] = (payments[p.method] || 0) + p.amount;
-                    });
-                } else if (sale.paymentMethod && sale.paymentMethod !== 'Múltiplo') {
-                    // Fallback para vendas que não tem o array de pagamentos (vendas simples)
-                    const method = sale.paymentMethod as PaymentMethod;
-                    payments[method] = (payments[method] || 0) + sale.total;
-                }
-                payments.total += sale.total;
+
+        financiallyCompletedSalesInSession.forEach(sale => {
+            if (sale.payments && sale.payments.length > 0) {
+                const paymentsSum = sale.payments.reduce((sum, p) => sum + p.amount, 0);
+
+                sale.payments.forEach(p => {
+                    if (p.method !== 'Fiado') {
+                        const amount = (paymentsSum > 0 && Math.abs(paymentsSum - sale.total) >= 0.01)
+                            ? (p.amount / paymentsSum) * sale.total
+                            : p.amount;
+                        payments[p.method] = (payments[p.method] || 0) + amount;
+                    }
+                });
+            } else if (sale.paymentMethod && sale.paymentMethod !== 'Fiado' && sale.paymentMethod !== 'Múltiplo') {
+                const method = sale.paymentMethod as PaymentMethod;
+                payments[method] = (payments[method] || 0) + sale.total;
             }
+            payments.total += sale.total;
         });
 
         const expectedInCash = (cashierState.openingBalance || 0) + (payments['Dinheiro'] || 0);
-        const expectedTotal = expectedInCash + (payments['Cartão Débito'] || 0) + (payments['Cartão Crédito'] || 0) + (payments['PIX'] || 0);
+        const expectedTotal = (cashierState.openingBalance || 0) + payments.total;
 
-        const openTime = new Date(cashierState.openTime.split(', ')[0].split('/').reverse().join('-') + 'T' + cashierState.openTime.split(', ')[1]);
+        const openDate = parseOpenDate(cashierState.openedAtIso, cashierState.openTime);
         const closeTime = new Date();
-        const durationMs = closeTime.getTime() - openTime.getTime();
-        const durationHours = Math.floor(durationMs / 3600000);
-        const durationMinutes = Math.floor((durationMs % 3600000) / 60000);
-        const duration = `${durationHours}h ${durationMinutes}min`;
+        let duration = 'N/A';
+        if (openDate) {
+            const durationMs = Math.max(0, closeTime.getTime() - openDate.getTime());
+            const durationHours = Math.floor(durationMs / 3600000);
+            const durationMinutes = Math.floor((durationMs % 3600000) / 60000);
+            duration = `${durationHours}h ${durationMinutes}min`;
+        }
 
         const general = settings?.general;
 
@@ -71,7 +106,7 @@ const CloseCashierModal: React.FC<CloseCashierModalProps & { settings?: SystemSe
                 name: cashierState.operatorName || 'N/A',
             },
             period: {
-                openTime: cashierState.openTime,
+                openTime: cashierState.openTime || (openDate ? openDate.toLocaleString('pt-BR') : 'N/A'),
                 closeTime: closeTime.toLocaleString('pt-BR'),
                 duration: duration,
             },
@@ -134,7 +169,7 @@ const CloseCashierModal: React.FC<CloseCashierModalProps & { settings?: SystemSe
         // Header
         pdf.setFont('courier', 'bold');
         pdf.setFontSize(10);
-        pdf.text(summaryData.establishment.name.toUpperCase(), pdfWidth / 2, y, { align: 'center' });
+        pdf.text((summaryData.establishment.name || 'SKYMiniMercado').toUpperCase(), pdfWidth / 2, y, { align: 'center' });
         y += lineSpacing;
 
         pdf.setFontSize(7);
@@ -171,8 +206,10 @@ const CloseCashierModal: React.FC<CloseCashierModalProps & { settings?: SystemSe
 
         drawSectionHeader('FORMAS DE PAGAMENTO');
         Object.entries(summaryData.payments).filter(([key]) => key !== 'total').forEach(([method, total]) => {
-            if ((total as number) > 0) {
-                drawRow(`${method}:`, `R$ ${(total as number).toFixed(2)}`);
+            const displayValue = total as number;
+
+            if (displayValue > 0) {
+                drawRow(`${method}:`, `R$ ${displayValue.toFixed(2)}`);
             }
         });
 
@@ -205,11 +242,24 @@ const CloseCashierModal: React.FC<CloseCashierModalProps & { settings?: SystemSe
         pdf.save(`fechamento-caixa-${formattedDate}.pdf`);
     };
 
-    const handleConfirmAndPrint = () => {
-        if (summary) {
-            generateClosingPdf(summary);
+    const handleConfirmAndPrint = async () => {
+        if (isClosing) return;
+        setIsClosing(true);
+        try {
+            const closed = await onConfirmClose();
+            if (!closed) return;
+
+            if (summary) {
+                try {
+                    generateClosingPdf(summary);
+                } catch (pdfError) {
+                    console.error('Erro ao gerar PDF de fechamento:', pdfError);
+                    alert('O caixa foi fechado no sistema, mas houve um erro ao gerar o PDF de comprovante.');
+                }
+            }
+        } finally {
+            setIsClosing(false);
         }
-        onConfirmClose();
     };
 
     if (!isOpen || !modalRoot) return null;
@@ -268,6 +318,11 @@ const CloseCashierModal: React.FC<CloseCashierModalProps & { settings?: SystemSe
         return (
             <div className="bg-gray-800 rounded-lg shadow-xl w-full max-w-2xl p-6 border border-gray-700 flex flex-col">
                 <h2 className="text-2xl font-bold text-white mb-4 text-center">Relatório de Fechamento de Caixa</h2>
+                {salesSyncError && (
+                    <div className="mb-4 p-3 rounded-md bg-red-900/50 border border-red-500 text-red-200 text-sm text-center">
+                        Atenção: não foi possível carregar todas as vendas do servidor. Aguarde a internet voltar antes de fechar o caixa.
+                    </div>
+                )}
                 <div className="flex-1 bg-gray-900/50 p-4 rounded-md overflow-y-auto max-h-[60vh] font-mono text-gray-300 space-y-4">
 
                     <ReportSection title="1. Identificação do Estabelecimento">
@@ -297,9 +352,13 @@ const CloseCashierModal: React.FC<CloseCashierModalProps & { settings?: SystemSe
                     </ReportSection>
 
                     <ReportSection title="6. Formas de Pagamento">
-                        {Object.entries(summary.payments).filter(([key]) => key !== 'total').map(([method, total]) => (
-                            <ReportRow key={method} label={`${method}:`} value={total as number} />
-                        ))}
+                        {Object.entries(summary.payments).filter(([key]) => key !== 'total').map(([method, total]) => {
+                            const displayValue = total as number;
+
+                            return (
+                                <ReportRow key={method} label={`${method}:`} value={displayValue} />
+                            );
+                        })}
                     </ReportSection>
 
                     <ReportSection title="7. Movimentações de Caixa">
@@ -318,8 +377,10 @@ const CloseCashierModal: React.FC<CloseCashierModalProps & { settings?: SystemSe
 
                 </div>
                 <div className="flex justify-between items-center mt-6">
-                    <button onClick={() => setStep('input')} className="px-6 py-3 bg-gray-600 hover:bg-gray-500 text-white font-bold rounded-md transition-colors">Voltar</button>
-                    <button onClick={handleConfirmAndPrint} className="px-6 py-3 bg-red-800 hover:bg-red-700 text-white font-bold rounded-md transition-colors">Confirmar Fechamento</button>
+                    <button onClick={() => setStep('input')} disabled={isClosing} className="px-6 py-3 bg-gray-600 hover:bg-gray-500 disabled:opacity-50 text-white font-bold rounded-md transition-colors">Voltar</button>
+                    <button onClick={handleConfirmAndPrint} disabled={isClosing} className="px-6 py-3 bg-red-800 hover:bg-red-700 disabled:bg-gray-600 disabled:cursor-not-allowed text-white font-bold rounded-md transition-colors">
+                        {isClosing ? 'Fechando...' : 'Confirmar Fechamento'}
+                    </button>
                 </div>
             </div>
         );

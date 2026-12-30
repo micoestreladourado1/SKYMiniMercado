@@ -1,19 +1,21 @@
 import React, { useState } from 'react';
-import { CashierState, Employee, SystemSettings } from '../types';
+import { CashierState, Employee, SystemSettings, CompletedSale } from '../types';
 import OpenCashierModal from './OpenCashierModal';
 import CashierConfirmationModal from './CashierConfirmationModal';
 import CloseCashierModal from './CloseCashierModal';
 
 interface CashierScreenProps {
     cashierState: CashierState;
-    onOpenCashier: (details: { openingBalance: number; operatorName: string }) => void;
-    onCloseCashier: () => void;
+    onOpenCashier: (details: { openingBalance: number; operatorName: string }) => Promise<boolean>;
+    onCloseCashier: () => Promise<boolean>;
     employees: Employee[];
     loggedInUser: Employee;
     settings?: SystemSettings;
+    allSales: CompletedSale[];
+    salesSyncError?: boolean;
 }
 
-const CashierScreen: React.FC<CashierScreenProps> = ({ cashierState, onOpenCashier, onCloseCashier, employees, loggedInUser, settings }) => {
+const CashierScreen: React.FC<CashierScreenProps> = ({ cashierState, onOpenCashier, onCloseCashier, employees, loggedInUser, settings, allSales, salesSyncError }) => {
     const [isOpeningModalOpen, setOpeningModalOpen] = useState(false);
     const [isClosingModalOpen, setClosingModalOpen] = useState(false);
     const [openingDetails, setOpeningDetails] = useState<{ operatorName: string; openingBalance: number } | null>(null);
@@ -28,11 +30,13 @@ const CashierScreen: React.FC<CashierScreenProps> = ({ cashierState, onOpenCashi
         }
     };
 
-    const handleConfirmAndExport = () => {
-        if (openingDetails) {
-            onOpenCashier(openingDetails);
+    const handleConfirmAndExport = async (): Promise<boolean> => {
+        if (!openingDetails) return false;
+        const opened = await onOpenCashier(openingDetails);
+        if (opened) {
             setOpeningDetails(null); // Limpa os detalhes e fecha o modal.
         }
+        return opened;
     };
 
     const handleCloseConfirmation = () => {
@@ -44,9 +48,12 @@ const CashierScreen: React.FC<CashierScreenProps> = ({ cashierState, onOpenCashi
         setOpeningModalOpen(true); // Reabre o modal de entrada
     };
 
-    const handleConfirmCloseCashier = () => {
-        onCloseCashier();
-        setClosingModalOpen(false);
+    const handleConfirmCloseCashier = async (): Promise<boolean> => {
+        const closed = await onCloseCashier();
+        if (closed) {
+            setClosingModalOpen(false);
+        }
+        return closed;
     };
 
     return (
@@ -117,6 +124,8 @@ const CashierScreen: React.FC<CashierScreenProps> = ({ cashierState, onOpenCashi
                 onConfirmClose={handleConfirmCloseCashier}
                 cashierState={cashierState}
                 sessionSales={cashierState.sessionSales || []}
+                allSales={allSales}
+                salesSyncError={salesSyncError}
                 settings={settings}
             />
         </>

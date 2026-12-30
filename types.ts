@@ -24,6 +24,7 @@ export interface Product {
   unit_id: number;
   total_sold: number;
   on_shopping_list?: boolean;
+  image_url?: string;
   created_at?: string;
 }
 
@@ -105,8 +106,10 @@ export interface CashierState {
   id: number;
   status: CashierStatus;
   openingBalance?: number;
+  operatorId?: string;
   operatorName?: string;
   openTime?: string;
+  openedAtIso?: string;
   cashierNumber?: number;
   sessionSales?: CompletedSale[];
 }

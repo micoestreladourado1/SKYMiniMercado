@@ -26,6 +26,39 @@ import useDashboardData from './hooks/useDashboardData';
 import { AppScreen, Product, ReceivableEntry, CartItem, Customer, InternalUseEntry, Category, Unit, Employee, CashierState, CompletedSale, PaymentMethod, SystemSettings } from './types';
 import { supabase } from './lib/supabaseClient';
 
+const OPEN_CASHIER_CACHE_KEY = 'sky_open_cashier_session';
+
+const readCachedOpenCashier = (): CashierState | null => {
+  try {
+    const raw = localStorage.getItem(OPEN_CASHIER_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.status === 'open' && typeof parsed.id === 'number') {
+      return parsed as CashierState;
+    }
+  } catch (e) {
+    console.warn('Falha ao ler cache do caixa aberto:', e);
+  }
+  return null;
+};
+
+const writeCachedOpenCashier = (state: CashierState) => {
+  try {
+    const { sessionSales: _ignored, ...persistable } = state;
+    localStorage.setItem(OPEN_CASHIER_CACHE_KEY, JSON.stringify({ ...persistable, status: 'open' }));
+  } catch (e) {
+    console.warn('Falha ao salvar cache do caixa aberto:', e);
+  }
+};
+
+const clearCachedOpenCashier = () => {
+  try {
+    localStorage.removeItem(OPEN_CASHIER_CACHE_KEY);
+  } catch (e) {
+    console.warn('Falha ao limpar cache do caixa aberto:', e);
+  }
+};
+
 const App: React.FC = () => {
   const [authLoading, setAuthLoading] = useState(true);
   const [dataLoading, setDataLoading] = useState(true);
@@ -39,7 +72,13 @@ const App: React.FC = () => {
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [accountsReceivable, setAccountsReceivable] = useState<ReceivableEntry[]>([]);
   const [internalUseEntries, setInternalUseEntries] = useState<InternalUseEntry[]>([]);
-  const [cashierState, setCashierState] = useState<CashierState>({ id: 1, status: 'closed', cashierNumber: 1 });
+  const [cashierState, setCashierState] = useState<CashierState>(() => {
+    return readCachedOpenCashier() || { id: 1, status: 'closed', cashierNumber: 1 };
+  });
+  const [cashierSyncError, setCashierSyncError] = useState(false);
+  const [salesSyncError, setSalesSyncError] = useState(false);
+  const fetchRequestIdRef = React.useRef(0);
+  const realtimeDebounceRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const [currentSessionSales, setCurrentSessionSales] = useState<CompletedSale[]>([]);
   const [allSales, setAllSales] = useState<CompletedSale[]>([]);
   const [allSessions, setAllSessions] = useState<any[]>([]);
@@ -164,14 +203,21 @@ const App: React.FC = () => {
   };
 
 
-  const fetchInitialData = React.useCallback(async () => {
+  const fetchInitialData = React.useCallback(async (silent = false) => {
     if (loggedInUser) {
-      setDataLoading(true);
+      const requestId = ++fetchRequestIdRef.current;
+      if (!silent) {
+        setDataLoading(true);
+      }
       try {
         setLoadingStatus('Carregando dados principais...');
 
         // Start fetching products separately to handle pagination reference
-        const productsPromise = fetchAllProductsInChunks((count) => setLoadingStatus(`Carregando produtos (${count})...`));
+        const productsPromise = fetchAllProductsInChunks((count) => {
+          if (requestId === fetchRequestIdRef.current) {
+            setLoadingStatus(`Carregando produtos (${count})...`);
+          }
+        });
 
         const [productsData, categoriesRes, unitsRes, customersRes, employeesRes, settingsRes, receivablesRes, internalUseRes] = await Promise.all([
           productsPromise,
@@ -183,6 +229,8 @@ const App: React.FC = () => {
           supabase.from('receivables').select('*').order('created_at', { ascending: false }),
           supabase.from('internal_use').select('*').order('created_at', { ascending: false }),
         ]);
+
+        if (requestId !== fetchRequestIdRef.current) return;
 
         setLoadingStatus('Processando produtos...');
         // Products are already an array from our helper function
@@ -226,16 +274,97 @@ const App: React.FC = () => {
           })));
         }
 
+        // --- FETCH ALL CASHIER SESSIONS (INDEPENDENT OF SALES) ---
+        setLoadingStatus('Carregando registros de caixa...');
+        const { data: allSessionsData, error: allSessionsError } = await supabase
+          .from('cashier_sessions')
+          .select('*, employees(name)')
+          .order('opened_at', { ascending: false })
+          .limit(4); // Pegar os últimos 4 caixas para o dashboard
+
+        if (allSessionsError) {
+          console.error("Error fetching all cashier sessions:", allSessionsError);
+        } else {
+          setAllSessions(allSessionsData || []);
+        }
+
+        // --- FETCH OPEN CASHIER SESSION (INDEPENDENT OF SALES, SAFE AGAINST MULTIPLE OPEN ROWS) ---
+        setLoadingStatus('Verificando sessão do caixa...');
+        let activeOpenSession: any = null;
+        const { data: openSessionsData, error: openSessionError } = await supabase
+          .from('cashier_sessions')
+          .select('*')
+          .eq('status', 'open')
+          .order('opened_at', { ascending: false })
+          .limit(1);
+
+        if (requestId !== fetchRequestIdRef.current) return;
+
+        if (openSessionError) {
+          console.error("Error fetching open cashier session:", openSessionError);
+          setCashierSyncError(true);
+          // Em caso de falha de conexão/banco, NÃO fecha o caixa nem sobrescreve um caixa aberto.
+          const cachedOpen = readCachedOpenCashier();
+          if (cachedOpen) {
+            setCashierState(prev => (prev.status === 'open' ? prev : cachedOpen));
+          }
+          setToast({
+            message: 'Não foi possível verificar o status do caixa no servidor. Mantendo o último estado conhecido.',
+            type: 'error'
+          });
+        } else {
+          setCashierSyncError(false);
+          if (openSessionsData && openSessionsData.length > 0) {
+            activeOpenSession = openSessionsData[0];
+            const restoredState: CashierState = {
+              id: activeOpenSession.id,
+              status: 'open',
+              openingBalance: activeOpenSession.opening_balance,
+              operatorId: activeOpenSession.operator_id,
+              operatorName: activeOpenSession.operator_name || (loggedInUser?.name ?? 'Desconhecido'),
+              openTime: new Date(activeOpenSession.opened_at).toLocaleString('pt-BR'),
+              openedAtIso: activeOpenSession.opened_at,
+              sessionSales: [],
+              cashierNumber: activeOpenSession.cashier_number
+            };
+            setCashierState(restoredState);
+            writeCachedOpenCashier(restoredState);
+          } else {
+            // Banco confirmou com sucesso que não há nenhum caixa aberto.
+            setCashierState(prev => ({ ...prev, status: 'closed', operatorId: undefined, openedAtIso: undefined }));
+            setCurrentSessionSales([]);
+            clearCachedOpenCashier();
+          }
+        }
+
         // --- FETCH ALL SALES (HISTORICAL) ---
         setLoadingStatus('Carregando histórico de vendas...');
-        const { data: allSalesData, error: allSalesError } = await supabase
+        let { data: allSalesData, error: allSalesError } = await supabase
           .from('sales')
-          .select('*, sale_items(*, products(name))')
+          .select('*, operator:operator_id(name), reverter:reversed_by(name), sale_items(*, products(name))')
           .order('created_at', { ascending: false });
 
         if (allSalesError) {
+          console.warn("Extended sales query failed, retrying without relationship aliases:", allSalesError);
+          const fallbackRes = await supabase
+            .from('sales')
+            .select('*, sale_items(*, products(name))')
+            .order('created_at', { ascending: false });
+          allSalesData = fallbackRes.data;
+          allSalesError = fallbackRes.error;
+        }
+
+        if (requestId !== fetchRequestIdRef.current) return;
+
+        if (allSalesError) {
           console.error("Error fetching all sales:", allSalesError);
+          setSalesSyncError(true);
+          setToast({
+            message: 'Não foi possível carregar o histórico de vendas. Aguarde a conexão voltar antes de fechar o caixa.',
+            type: 'error'
+          });
         } else if (allSalesData) {
+          setSalesSyncError(false);
           const mappedAllSales: CompletedSale[] = allSalesData.map((s: any) => ({
             id: s.id,
             cart: s.sale_items?.map((item: any) => ({
@@ -252,97 +381,101 @@ const App: React.FC = () => {
             amountPaid: Number(s.total),
             change: 0,
             date: s.created_at,
-            operatorName: s.employees?.name || 'Operador',
+            operatorName: s.operator?.name || s.employees?.name || 'Operador',
             cashierNumber: s.cashier_number,
             status: s.status as any,
             payments: s.payments || [],
             cancellationReason: s.cancellation_reason,
-            reversedBy: s.reversed_by,
+            reversedBy: s.reverter?.name || s.reversed_by || undefined,
             reversedAt: s.reversed_at ? s.reversed_at : undefined
           }));
           setAllSales(mappedAllSales);
 
-          // --- FETCH ALL CASHIER SESSIONS ---
-          setLoadingStatus('Carregando registros de caixa...');
-          const { data: allSessionsData, error: allSessionsError } = await supabase
-            .from('cashier_sessions')
-            .select('*, employees(name)')
-            .order('opened_at', { ascending: false })
-            .limit(4); // Pegar os últimos 4 caixas para o dashboard
-
-          if (allSessionsError) {
-            console.error("Error fetching all cashier sessions:", allSessionsError);
-          } else {
-            setAllSessions(allSessionsData || []);
-          }
-
-          // --- FETCH OPEN CASHIER SESSION ---
-          setLoadingStatus('Verificando sessão do caixa...');
-          const { data: openSessionData, error: openSessionError } = await supabase
-            .from('cashier_sessions')
-            .select('*')
-            .eq('status', 'open')
-            .order('opened_at', { ascending: false })
-            .maybeSingle();
-
-          if (openSessionError) {
-            console.error("Error fetching open cashier session:", openSessionError);
-          } else if (openSessionData) {
-            setCashierState({
-              id: openSessionData.id,
-              status: 'open',
-              openingBalance: openSessionData.opening_balance,
-              operatorName: openSessionData.operator_name || (loggedInUser?.name ?? 'Desconhecido'),
-              openTime: new Date(openSessionData.opened_at).toLocaleString('pt-BR'),
-              sessionSales: [],
-              cashierNumber: openSessionData.cashier_number
-            });
-
-            // RECUPERAR VENDAS DA SESSÃO ATUAL (Filtramos das allSales pré-carregadas)
-            const sessionSales = allSalesData?.filter((s: any) => s.cashier_session_id === openSessionData.id)
-              .map((s: any) => {
-                const found = mappedAllSales.find(ms => ms.id === s.id);
-                return found;
-              }).filter(Boolean) as CompletedSale[];
+          // RECUPERAR VENDAS DA SESSÃO ATUAL (Filtramos das allSales pré-carregadas)
+          if (activeOpenSession) {
+            const sessionSales = allSalesData
+              .filter((s: any) => s.cashier_session_id === activeOpenSession.id)
+              .map((s: any) => mappedAllSales.find(ms => ms.id === s.id))
+              .filter(Boolean) as CompletedSale[];
             setCurrentSessionSales(sessionSales);
-          } else {
-            setCashierState(prev => ({ ...prev, status: 'closed' }));
           }
-          // ----------------------------------
-        } // This closes the `else if (allSalesData)` block
+        }
       } catch (error: any) { // This catch is for the main try block that starts with `setLoadingStatus('Carregando dados principais...');`
+        if (requestId !== fetchRequestIdRef.current) return;
         console.error("Error fetching initial data:", error);
-        alert(`Erro ao carregar dados do sistema: ${error.message}`);
+        setCashierSyncError(true);
+        setSalesSyncError(true);
+        if (silent) {
+          setToast({
+            message: `Sem conexão para sincronizar dados: ${error.message}. Tentando novamente...`,
+            type: 'error'
+          });
+        } else {
+          alert(`Erro ao carregar dados do sistema: ${error.message}`);
+        }
       } finally {
-        setDataLoading(false);
-        setLoadingStatus('Carregamento concluído.');
+        if (!silent && requestId === fetchRequestIdRef.current) {
+          setDataLoading(false);
+        }
+        if (requestId === fetchRequestIdRef.current) {
+          setLoadingStatus('Carregamento concluído.');
+        }
       }
     }
   }, [loggedInUser]);
 
   useEffect(() => {
+    if (!loggedInUser) return;
+
     fetchInitialData();
 
-    // --- REAL-TIME SUBSCRIPTIONS ---
+    // --- REAL-TIME SUBSCRIPTIONS (COM DEBOUNCE PARA EVITAR CORRIDA APÓS RECONEXÃO) ---
+    const scheduleSilentRefresh = () => {
+      if (realtimeDebounceRef.current) {
+        clearTimeout(realtimeDebounceRef.current);
+      }
+      realtimeDebounceRef.current = setTimeout(() => {
+        fetchInitialData(true);
+      }, 300);
+    };
+
     const channels = [
-      supabase.channel('dashboard-sales').on('postgres_changes', { event: '*', schema: 'public', table: 'sales' }, () => fetchInitialData()),
-      supabase.channel('dashboard-products').on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, () => fetchInitialData()),
-      supabase.channel('dashboard-internal-use').on('postgres_changes', { event: '*', schema: 'public', table: 'internal_use' }, () => fetchInitialData()),
-      supabase.channel('dashboard-receivables').on('postgres_changes', { event: '*', schema: 'public', table: 'receivables' }, () => fetchInitialData()),
-      supabase.channel('dashboard-sessions').on('postgres_changes', { event: '*', schema: 'public', table: 'cashier_sessions' }, () => fetchInitialData()),
-      supabase.channel('dashboard-categories').on('postgres_changes', { event: '*', schema: 'public', table: 'categories' }, () => fetchInitialData()),
-      supabase.channel('dashboard-units').on('postgres_changes', { event: '*', schema: 'public', table: 'units' }, () => fetchInitialData()),
-      supabase.channel('dashboard-customers').on('postgres_changes', { event: '*', schema: 'public', table: 'customers' }, () => fetchInitialData()),
-      supabase.channel('dashboard-employees').on('postgres_changes', { event: '*', schema: 'public', table: 'employees' }, () => fetchInitialData()),
-      supabase.channel('dashboard-settings').on('postgres_changes', { event: '*', schema: 'public', table: 'settings' }, () => fetchInitialData())
+      supabase.channel('dashboard-sales').on('postgres_changes', { event: '*', schema: 'public', table: 'sales' }, scheduleSilentRefresh),
+      supabase.channel('dashboard-products').on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, scheduleSilentRefresh),
+      supabase.channel('dashboard-internal-use').on('postgres_changes', { event: '*', schema: 'public', table: 'internal_use' }, scheduleSilentRefresh),
+      supabase.channel('dashboard-receivables').on('postgres_changes', { event: '*', schema: 'public', table: 'receivables' }, scheduleSilentRefresh),
+      supabase.channel('dashboard-sessions').on('postgres_changes', { event: '*', schema: 'public', table: 'cashier_sessions' }, scheduleSilentRefresh),
+      supabase.channel('dashboard-categories').on('postgres_changes', { event: '*', schema: 'public', table: 'categories' }, scheduleSilentRefresh),
+      supabase.channel('dashboard-units').on('postgres_changes', { event: '*', schema: 'public', table: 'units' }, scheduleSilentRefresh),
+      supabase.channel('dashboard-customers').on('postgres_changes', { event: '*', schema: 'public', table: 'customers' }, scheduleSilentRefresh),
+      supabase.channel('dashboard-employees').on('postgres_changes', { event: '*', schema: 'public', table: 'employees' }, scheduleSilentRefresh),
+      supabase.channel('dashboard-settings').on('postgres_changes', { event: '*', schema: 'public', table: 'settings' }, scheduleSilentRefresh)
     ];
 
     channels.forEach(channel => channel.subscribe());
 
+    const handleOnline = () => {
+      scheduleSilentRefresh();
+    };
+    window.addEventListener('online', handleOnline);
+
     return () => {
+      if (realtimeDebounceRef.current) {
+        clearTimeout(realtimeDebounceRef.current);
+      }
+      window.removeEventListener('online', handleOnline);
       channels.forEach(channel => supabase.removeChannel(channel));
     };
   }, [loggedInUser, fetchInitialData]);
+
+  // Se houver falha ao sincronizar o status do caixa (ex.: PC reiniciou e rede ainda está subindo), tenta novamente.
+  useEffect(() => {
+    if (!loggedInUser || !cashierSyncError) return;
+    const retryTimer = setTimeout(() => {
+      fetchInitialData(true);
+    }, 5000);
+    return () => clearTimeout(retryTimer);
+  }, [loggedInUser, cashierSyncError, fetchInitialData]);
 
   const { data: dashboardData, loading: dashboardLoading } = useDashboardData(allSales, products, internalUseEntries, settings, allSessions);
 
@@ -360,7 +493,12 @@ const App: React.FC = () => {
 
     // Limpa todos os outros estados para garantir um logout limpo e evitar
     // que dados da sessão anterior "pisquem" na tela para o próximo usuário.
+    clearCachedOpenCashier();
+    setCashierSyncError(false);
+    setSalesSyncError(false);
     setCurrentSessionSales([]);
+    setAllSales([]);
+    setAllSessions([]);
     setAccountsReceivable([]);
     setInternalUseEntries([]);
     setCashierState({ id: 1, status: 'closed', cashierNumber: 1 });
@@ -380,8 +518,45 @@ const App: React.FC = () => {
     setCurrentScreen('pos');
   };
 
-  const handleOpenCashier = async (details: { openingBalance: number; operatorName: string; }) => {
+  const handleOpenCashier = async (details: { openingBalance: number; operatorName: string; }): Promise<boolean> => {
+    const restoreExistingSession = (existing: any) => {
+      const restoredState: CashierState = {
+        id: existing.id,
+        status: 'open',
+        openingBalance: existing.opening_balance,
+        operatorId: existing.operator_id,
+        operatorName: existing.operator_name || (loggedInUser?.name ?? 'Desconhecido'),
+        openTime: new Date(existing.opened_at).toLocaleString('pt-BR'),
+        openedAtIso: existing.opened_at,
+        sessionSales: [],
+        cashierNumber: existing.cashier_number
+      };
+      setCashierState(restoredState);
+      writeCachedOpenCashier(restoredState);
+    };
+
     try {
+      // Evita criar sessões duplicadas caso já exista um caixa aberto no banco.
+      const { data: existingSessions, error: checkError } = await supabase
+        .from('cashier_sessions')
+        .select('*')
+        .eq('status', 'open')
+        .order('opened_at', { ascending: false })
+        .limit(1);
+
+      if (checkError) {
+        console.error("Error checking existing open cashier session:", checkError);
+        alert(`Erro ao verificar se já existe caixa aberto: ${checkError.message}`);
+        return false;
+      }
+
+      if (existingSessions && existingSessions.length > 0) {
+        restoreExistingSession(existingSessions[0]);
+        fetchInitialData(true);
+        alert('Já existe um caixa aberto no sistema. A sessão ativa foi restaurada.');
+        return false;
+      }
+
       const { data, error } = await supabase
         .from('cashier_sessions')
         .insert({
@@ -396,56 +571,124 @@ const App: React.FC = () => {
         .single();
 
       if (error) {
+        // Caso o índice único bloqueie uma abertura simultânea (ex.: 2 abas abertas)
+        if ((error as any).code === '23505') {
+          const { data: activeAfterConflict } = await supabase
+            .from('cashier_sessions')
+            .select('*')
+            .eq('status', 'open')
+            .order('opened_at', { ascending: false })
+            .limit(1);
+          if (activeAfterConflict && activeAfterConflict.length > 0) {
+            restoreExistingSession(activeAfterConflict[0]);
+            fetchInitialData(true);
+            alert('Já existe um caixa aberto no sistema. A sessão ativa foi restaurada.');
+            return false;
+          }
+        }
         console.error("Error opening cashier session in DB:", error);
         alert(`Erro ao salvar abertura de caixa no banco de dados: ${error.message}`);
-        return;
+        return false;
       }
 
       if (data) {
-        setCashierState({
+        const openedState: CashierState = {
           id: data.id, // Use the DB ID
           status: 'open',
           openingBalance: details.openingBalance,
+          operatorId: data.operator_id,
           operatorName: details.operatorName,
           openTime: new Date(data.opened_at).toLocaleString('pt-BR'),
+          openedAtIso: data.opened_at,
           sessionSales: [],
           cashierNumber: data.cashier_number
-        });
+        };
+        setCashierState(openedState);
+        writeCachedOpenCashier(openedState);
         setCurrentSessionSales([]);
         alert('Caixa aberto com sucesso!');
+        return true;
       }
+      return false;
     } catch (e: any) {
       console.error("Unexpected error opening cashier:", e);
       alert(`Erro inesperado ao abrir caixa: ${e.message}`);
+      return false;
     }
   };
 
-  const handleCloseCashier = async () => {
-    if (cashierState.status !== 'open') return;
+  // O fechamento de caixa só ocorre manualmente por ação explícita do operador.
+  const handleCloseCashier = async (): Promise<boolean> => {
+    if (cashierState.status !== 'open') return false;
 
     try {
-      const { error } = await supabase
+      const { data: updatedRows, error } = await supabase
         .from('cashier_sessions')
         .update({
           status: 'closed',
           closed_at: new Date().toISOString()
         })
-        .eq('id', cashierState.id);
+        .eq('id', cashierState.id)
+        .eq('status', 'open')
+        .select('id');
 
       if (error) {
         console.error("Error closing cashier session in DB:", error);
         alert(`Erro ao fechar caixa no banco de dados: ${error.message}`);
-        // Deciding whether to proceed locally or not. Let's block to ensure consistency.
-        return;
+        return false;
       }
 
-      setCashierState({ ...cashierState, status: 'closed' });
+      if (!updatedRows || updatedRows.length === 0) {
+        // Verifica no banco se existe outra sessão ainda aberta antes de limpar o estado local
+        const { data: stillOpen, error: checkError } = await supabase
+          .from('cashier_sessions')
+          .select('*')
+          .eq('status', 'open')
+          .order('opened_at', { ascending: false })
+          .limit(1);
+
+        if (checkError) {
+          alert(`Não foi possível confirmar o fechamento no servidor: ${checkError.message}`);
+          return false;
+        }
+
+        if (stillOpen && stillOpen.length > 0) {
+          const active = stillOpen[0];
+          const restoredState: CashierState = {
+            id: active.id,
+            status: 'open',
+            openingBalance: active.opening_balance,
+            operatorId: active.operator_id,
+            operatorName: active.operator_name || (loggedInUser?.name ?? 'Desconhecido'),
+            openTime: new Date(active.opened_at).toLocaleString('pt-BR'),
+            openedAtIso: active.opened_at,
+            sessionSales: [],
+            cashierNumber: active.cashier_number
+          };
+          setCashierState(restoredState);
+          writeCachedOpenCashier(restoredState);
+          fetchInitialData(true);
+          alert('O caixa ativo mudou no servidor. Os dados foram atualizados — confira e confirme o fechamento novamente.');
+          return false;
+        }
+
+        setCashierState({ ...cashierState, status: 'closed', operatorId: undefined, openedAtIso: undefined });
+        clearCachedOpenCashier();
+        setCurrentSessionSales([]);
+        alert('Este caixa já estava fechado no servidor.');
+        return true;
+      }
+
+      setCashierState({ ...cashierState, status: 'closed', operatorId: undefined, openedAtIso: undefined });
+      clearCachedOpenCashier();
       setCurrentSessionSales([]);
       alert('Caixa fechado com sucesso!');
+      return true;
 
     } catch (e: any) {
       console.error("Unexpected error closing cashier:", e);
       alert(`Erro inesperado ao fechar caixa: ${e.message}`);
+      return false;
     }
   };
 
@@ -564,7 +807,7 @@ const App: React.FC = () => {
         .update({
           status: 'reversed',
           cancellation_reason: reason,
-          reversed_by: loggedInUser!.name,
+          reversed_by: loggedInUser!.id,
           reversed_at: new Date().toISOString()
         })
         .eq('id', saleId);
@@ -611,17 +854,33 @@ const App: React.FC = () => {
   };
 
   const handleAddProduct = async (newProduct: Omit<Product, 'id'>) => {
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from('products')
       .insert(newProduct)
       .select()
-      .single();
+      .maybeSingle();
+
+    if (error && error.message.includes('column') && error.message.includes('not found')) {
+      const match = error.message.match(/'([^']+)'/);
+      if (match && match[1]) {
+        const missingColumn = match[1];
+        console.warn(`Column '${missingColumn}' not found in DB. Retrying insert without it...`);
+        const { [missingColumn]: _, ...sanitizedProduct } = newProduct as any;
+        const retry = await supabase
+          .from('products')
+          .insert(sanitizedProduct)
+          .select()
+          .maybeSingle();
+        data = retry.data;
+        error = retry.error;
+      }
+    }
 
     if (data) {
       setProducts(prevProducts => [...prevProducts, data]);
     } else {
       console.error("Error adding product:", error);
-      if (error.message.includes('products_barcode_key')) {
+      if (error?.message?.includes('products_barcode_key')) {
         // Attempt to fetch the existing product to show its name
         const { data: existingProduct } = await supabase
           .from('products')
@@ -635,7 +894,7 @@ const App: React.FC = () => {
           alert(`Erro: Já existe um produto cadastrado com este código de barras (${newProduct.barcode}) no banco de dados (mas não foi possível ler o nome por permissão).`);
         }
       } else {
-        alert(`Erro ao adicionar produto: ${error.message}`);
+        alert(`Erro ao adicionar produto: ${error?.message || 'Erro desconhecido'}`);
       }
     }
   };
@@ -655,18 +914,26 @@ const App: React.FC = () => {
       .select()
       .maybeSingle();
 
-    // Se falhar por causa da coluna on_shopping_list, tentamos remover esse campo e atualizar o resto
-    if (error && error.message.includes('on_shopping_list')) {
-      console.warn("Column 'on_shopping_list' not found. Retrying without it...");
-      const { on_shopping_list, ...restUpdateData } = updateData as any;
-      const retry = await supabase
-        .from('products')
-        .update(restUpdateData)
-        .eq('id', id)
-        .select()
-        .maybeSingle();
-      data = retry.data;
-      error = retry.error;
+    // Loop de retry genérico para colunas não encontradas
+    let currentUpdateData = { ...updateData };
+    while (error && error.message.includes('column') && error.message.includes('not found')) {
+      const match = error.message.match(/'([^']+)'/);
+      if (match && match[1]) {
+        const missingColumn = match[1];
+        console.warn(`Column '${missingColumn}' not found in DB. Retrying update without it...`);
+        const { [missingColumn]: _, ...nextUpdateData } = currentUpdateData as any;
+        currentUpdateData = nextUpdateData;
+        const retry = await supabase
+          .from('products')
+          .update(currentUpdateData)
+          .eq('id', id)
+          .select()
+          .maybeSingle();
+        data = retry.data;
+        error = retry.error;
+      } else {
+        break; // Não conseguiu extrair o nome da coluna
+      }
     }
 
     if (data) {
@@ -1344,7 +1611,11 @@ const App: React.FC = () => {
               onClick={async () => {
                 setConnectionError(null);
                 setLoadingStatus("Saindo...");
+                const cachedCashier = localStorage.getItem(OPEN_CASHIER_CACHE_KEY);
                 localStorage.clear(); // Force clear local storage
+                if (cachedCashier) {
+                  localStorage.setItem(OPEN_CASHIER_CACHE_KEY, cachedCashier);
+                }
                 await supabase.auth.signOut();
                 window.location.reload();
               }}
@@ -1388,6 +1659,8 @@ const App: React.FC = () => {
           cashierState={{ ...cashierState, sessionSales: currentSessionSales }} onOpenCashier={handleOpenCashier}
           onCloseCashier={handleCloseCashier} employees={employees} loggedInUser={loggedInUser}
           settings={settings}
+          allSales={allSales}
+          salesSyncError={salesSyncError}
         />;
       case 'products':
         return <ProductManagementScreen
