@@ -56,21 +56,6 @@ const CloseCashierModal: React.FC<CloseCashierModalProps & { settings?: SystemSe
             return s.status === 'completed' && s.paymentMethod !== 'Fiado';
         });
 
-        // Helper function for date parsing (matching Dashboard logic)
-        const parseBrazilianDateString = (dateStr: string): Date | null => {
-            const date = new Date(dateStr);
-            return isNaN(date.getTime()) ? null : date;
-        };
-
-        const todayStr = new Date().toLocaleDateString('pt-BR');
-
-        // Filter allSales to only include financially completed sales from TODAY (matches Dashboard)
-        const financiallyCompletedSalesToday = allSales.filter(s => {
-            const saleDate = parseBrazilianDateString(s.date);
-            const isToday = saleDate ? saleDate.toLocaleDateString('pt-BR') === todayStr : false;
-            return s.status === 'completed' && s.paymentMethod !== 'Fiado' && isToday;
-        });
-
         const payments: { [key in PaymentMethod]?: number } & { total: number } = { total: 0 };
 
         financiallyCompletedSalesInSession.forEach(sale => {
@@ -140,7 +125,7 @@ const CloseCashierModal: React.FC<CloseCashierModalProps & { settings?: SystemSe
                 difference: countedCash - expectedInCash,
             }
         };
-    }, [cashierState, allSales, countedCash, settings]);
+    }, [cashierState, sessionSales, countedCash, settings]);
 
     const generateClosingPdf = (summaryData: CashierClosingSummary) => {
         const pdfWidth = 80; // Changed to 80mm standard thermal
