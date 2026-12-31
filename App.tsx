@@ -278,7 +278,7 @@ const App: React.FC = () => {
         setLoadingStatus('Carregando registros de caixa...');
         const { data: allSessionsData, error: allSessionsError } = await supabase
           .from('cashier_sessions')
-          .select('*, employees(name)')
+          .select('*')
           .order('opened_at', { ascending: false })
           .limit(4); // Pegar os últimos 4 caixas para o dashboard
 
@@ -342,14 +342,16 @@ const App: React.FC = () => {
         let { data: allSalesData, error: allSalesError } = await supabase
           .from('sales')
           .select('*, operator:operator_id(name), reverter:reversed_by(name), sale_items(*, products(name))')
-          .order('created_at', { ascending: false });
+          .order('created_at', { ascending: false })
+          .limit(500);
 
         if (allSalesError) {
           console.warn("Extended sales query failed, retrying without relationship aliases:", allSalesError);
           const fallbackRes = await supabase
             .from('sales')
             .select('*, sale_items(*, products(name))')
-            .order('created_at', { ascending: false });
+            .order('created_at', { ascending: false })
+            .limit(500);
           allSalesData = fallbackRes.data;
           allSalesError = fallbackRes.error;
         }
