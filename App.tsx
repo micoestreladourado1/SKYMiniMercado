@@ -356,6 +356,17 @@ const App: React.FC = () => {
           allSalesError = fallbackRes.error;
         }
 
+        if (allSalesError) {
+          console.warn("Sales query with items failed, retrying plain sales query:", allSalesError);
+          const plainRes = await supabase
+            .from('sales')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(500);
+          allSalesData = plainRes.data;
+          allSalesError = plainRes.error;
+        }
+
         if (requestId !== fetchRequestIdRef.current) return;
 
         if (allSalesError) {
